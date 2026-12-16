@@ -11,10 +11,12 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   diffCassettes,
   formatCassetteDiff,
+  formatReportDiff,
   type CassetteDiffReport,
 } from "../src/diff.js";
+import { diffReports } from "../src/mcp-server.js";
 import { computeFingerprint } from "../src/schemas.js";
-import type { CassetteInteractionV1, CassetteV1 } from "../src/types.js";
+import type { CassetteInteractionV1, CassetteV1, ReportV1 } from "../src/types.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const cliPath = resolve(here, "../dist/cli.js");
@@ -417,4 +419,234 @@ it.each(["mcp.stdio", "mcp.http"] as const)("summarizes %s tools/list changes ac
     expect(result.status, result.stderr).toBe(1);
     expect(JSON.parse(result.stdout)).toEqual(report);
   }
+});
+
+function makeReport(
+  runId: string,
+  cases: Array<{ name: string; score: number; passed: boolean }>
+): ReportV1 {
+  const casesPassed = cases.filter((c) => c.passed).length;
+  const casesFailed = cases.length - casesPassed;
+  const avgScore =
+    cases.length === 0
+      ? 0
+      : cases.reduce((acc, c) => acc + c.score, 0) / cases.length;
+  const passRate = cases.length === 0 ? 0 : casesPassed / cases.length;
+  const status = casesFailed > 0 ? "failed" : "passed";
+  return {
+    schemaVersion: "evalvcr.report.v1",
+    runId,
+    createdAt: "2026-01-01T00:00:00.000Z",
+    durationMs: 12,
+    mode: "replay",
+    runtime: { language: "typescript", version: "0.4.1" },
+    threshold: 0.7,
+    status,
+    exitCode: status === "passed" ? 0 : 1,
+    summary: {
+      suitesTotal: 1,
+      suitesPassed: casesFailed === 0 ? 1 : 0,
+      casesTotal: cases.length,
+      casesPassed,
+      casesFailed,
+      trialsTotal: cases.length,
+      averageScore: avgScore,
+      passRate,
+      totalDurationMs: 12,
+      totalTokens: 100,
+      totalCostUsd: 0.001,
+      findingsCount: 0,
+      findingsBySeverity: { error: 0, warning: 0, info: 0 },
+    },
+    suites: [
+      {
+        name: "support-suite",
+        passed: casesFailed === 0,
+        averageScore: avgScore,
+        durationMs: 12,
+        cases: cases.map((c) => ({
+          name: c.name,
+          input: c.name,
+          passed: c.passed,
+          averageScore: c.score,
+          passRate: c.passed ? 1 : 0,
+          trials: [
+            {
+              trialIndex: 0,
+              passed: c.passed,
+              score: c.score,
+              durationMs: 4,
+              scores: [
+                {
+                  name: "exact",
+                  score: c.score,
+                  passed: c.passed,
+                },
+              ],
+              findings: [],
+            },
+          ],
+          findings: [],
+        })),
+      },
+    ],
+    findings: [],
+  };
+}
+
+describe("evalvcr diff --compact", () => {
+  it("documents --compact in `evalvcr diff --help`", () => {
+    const proc = spawnSync(process.execPath, [cliPath, "diff", "--help"], {
+      encoding: "utf8",
+    });
+    expect(proc.status, proc.stderr).toBe(0);
+    expect(proc.stdout).toContain("--compact");
+  });
+
+  it("prints a concise summary for identical and regressed Report v1 files with correct exit codes", () => {
+    const dir = makeTempDir();
+    const basePath = join(dir, "baseline-report.json");
+    const samePath = join(dir, "same-report.json");
+    const regressedPath = join(dir, "regressed-report.json");
+
+    const baseline = makeReport("run-base", [
+      { name: "stable-case", score: 1.0, passed: true },
+      { name: "improved-case", score: 0.5, passed: false },
+      { name: "regressed-case", score: 0.95, passed: true },
+    ]);
+    const regressed = makeReport("run-curr", [
+      { name: "stable-case", score: 1.0, passed: true },
+      { name: "improved-case", score: 0.9, passed: true },
+      { name: "regressed-case", score: 0.2, passed: false },
+      { name: "new-failing-case", score: 0.1, passed: false },
+    ]);
+
+    writeFileSync(basePath, JSON.stringify(baseline, null, 2));
+    writeFileSync(samePath, JSON.stringify(baseline, null, 2));
+    writeFileSync(regressedPath, JSON.stringify(regressed, null, 2));
+
+    // Identical reports with --compact -> exit 0
+    const cleanProc = spawnSync(
+      process.execPath,
+      [cliPath, "diff", basePath, samePath, "--compact"],
+      { encoding: "utf8" }
+    );
+    expect(cleanProc.status, cleanProc.stderr).toBe(0);
+    expect(cleanProc.stdout).toContain("evalvcr diff: CLEAN");
+    expect(cleanProc.stdout).toContain("No regressions or newly failing cases.");
+    expect(cleanProc.stdout).not.toContain("stable-case");
+
+    // Regressed reports with --compact -> exit 1, omits improved/unchanged cases
+    const compactProc = spawnSync(
+      process.execPath,
+      [cliPath, "diff", basePath, regressedPath, "--compact"],
+      { encoding: "utf8" }
+    );
+    expect(compactProc.status, compactProc.stderr).toBe(1);
+    expect(compactProc.stdout).toContain("evalvcr diff: REGRESSION DETECTED");
+    expect(compactProc.stdout).toContain("regressed=1");
+    expect(compactProc.stdout).toContain("[REGRESSED] support-suite / regressed-case");
+    expect(compactProc.stdout).toContain("[NEW FAIL]  support-suite / new-failing-case");
+    expect(compactProc.stdout).not.toContain("improved-case");
+    expect(compactProc.stdout).not.toContain("stable-case");
+
+    // Non-compact default includes improved cases too
+    const fullProc = spawnSync(
+      process.execPath,
+      [cliPath, "diff", basePath, regressedPath],
+      { encoding: "utf8" }
+    );
+    expect(fullProc.status, fullProc.stderr).toBe(1);
+    expect(fullProc.stdout).toContain("[IMPROVED]  support-suite / improved-case");
+
+    // Markdown & JSON compact formats
+    const mdProc = spawnSync(
+      process.execPath,
+      [cliPath, "diff", basePath, regressedPath, "--compact", "--format", "markdown"],
+      { encoding: "utf8" }
+    );
+    expect(mdProc.status, mdProc.stderr).toBe(1);
+    expect(mdProc.stdout).toContain("REGRESSED");
+    expect(mdProc.stdout).toContain("regressed-case");
+    expect(mdProc.stdout).not.toContain("improved-case");
+
+    const jsonProc = spawnSync(
+      process.execPath,
+      [cliPath, "diff", basePath, regressedPath, "--compact", "--json"],
+      { encoding: "utf8" }
+    );
+    expect(jsonProc.status, jsonProc.stderr).toBe(1);
+    const parsed = JSON.parse(jsonProc.stdout) as {
+      hasRegression: boolean;
+      regressions: unknown[];
+      newlyFailingCases: unknown[];
+      improvements?: unknown[];
+    };
+    expect(parsed.hasRegression).toBe(true);
+    expect(parsed.regressions).toHaveLength(1);
+    expect(parsed.newlyFailingCases).toHaveLength(1);
+    expect(parsed.improvements).toBeUndefined();
+
+    // Mismatched artifact types -> exit 2
+    const cassettePath = join(dir, "cassette.evalvcr.json");
+    writeFileSync(
+      cassettePath,
+      JSON.stringify(makeCassette("c", [makeInteraction(0)]), null, 2)
+    );
+    const mismatchProc = spawnSync(
+      process.execPath,
+      [cliPath, "diff", basePath, cassettePath, "--compact"],
+      { encoding: "utf8" }
+    );
+    expect(mismatchProc.status).toBe(2);
+    expect(mismatchProc.stderr).toContain("evalvcr:");
+  }, 15_000);
+
+  it("omits matched interactions for Cassette v1 files with --compact", () => {
+    const base0 = makeInteraction(0);
+    const base1 = makeInteraction(1);
+    const drifted1 = makeInteraction(1, {
+      response: { status: 500, sdk: { text: "boom" } },
+    });
+
+    const cleanReport = diffCassettes(
+      makeCassette("base", [base0, base1]),
+      makeCassette("same", [base0, base1])
+    );
+    const cleanCompact = formatCassetteDiff(cleanReport, "pretty", { compact: true });
+    expect(cleanCompact).toContain("evalvcr diff: CLEAN");
+    expect(cleanCompact).not.toContain("[MATCH]");
+    expect(cleanCompact).toContain("No drifted, missing, or extra interactions.");
+
+    const driftedReport = diffCassettes(
+      makeCassette("base", [base0, base1]),
+      makeCassette("curr", [base0, drifted1])
+    );
+    const driftedCompactPretty = formatCassetteDiff(driftedReport, "pretty", {
+      compact: true,
+    });
+    expect(driftedCompactPretty).toContain("evalvcr diff: DRIFT DETECTED");
+    expect(driftedCompactPretty).not.toContain("[MATCH]");
+    expect(driftedCompactPretty).toContain("#1 [DRIFTED]");
+
+    const driftedCompactJson = JSON.parse(
+      formatCassetteDiff(driftedReport, "json", { compact: true })
+    ) as CassetteDiffReport;
+    expect(driftedCompactJson.entries).toHaveLength(1);
+    expect(driftedCompactJson.entries[0]?.seq).toBe(1);
+  });
+
+  it("scrubs secrets in formatted Report v1 diffs", () => {
+    const secret = "sk-" + "z".repeat(48);
+    const base = makeReport(`run-${secret}`, [
+      { name: `case-${secret}`, score: 1.0, passed: true },
+    ]);
+    const curr = makeReport(`run-${secret}`, [
+      { name: `case-${secret}`, score: 0.1, passed: false },
+    ]);
+    const diff = diffReports(base, curr);
+    for (const fmt of ["pretty", "markdown", "json"] as const) {
+      expect(formatReportDiff(diff, fmt, { compact: true })).not.toContain(secret);
+    }
+  });
 });

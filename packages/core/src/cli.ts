@@ -10,10 +10,11 @@ import { fileURLToPath } from "node:url";
 import {
   diffCassettes,
   formatCassetteDiff,
+  formatReportDiff,
   type CassetteDiffFormat,
 } from "./diff.js";
 import { initProject } from "./init.js";
-import { startMcpStdioServer } from "./mcp-server.js";
+import { diffReports, startMcpStdioServer } from "./mcp-server.js";
 import { migrateEvalite } from "./migrate-evalite.js";
 import { formatReport, type ReportFormat } from "./reporters/index.js";
 import { EvalVCRInputError, runEvals, startEvalWatch } from "./runner.js";
@@ -43,7 +44,7 @@ Usage:
   evalvcr serve [--host 127.0.0.1] [--port 4310] [--dir .evalvcr]
   evalvcr mcp [--root <dir>]
   evalvcr inspect <file.json> [--format pretty|json] [--json] [--output <file>]
-  evalvcr diff <baseline.json> <actual.json> [--format pretty|json|markdown] [--json] [--ignore-response] [--output <file>]
+  evalvcr diff <baseline.json> <actual.json> [--format pretty|json|markdown] [--json] [--compact] [--ignore-response] [--output <file>]
   evalvcr scrub <cassette.json> [--write]
   evalvcr scrub <path...> [--check] [--format pretty|json]
   evalvcr verify [paths...] [--format pretty|json] [--json]
@@ -63,6 +64,7 @@ Options:
   --output <file>       Write formatted output to file
   --ci                  Also generate .github/workflows/evalvcr.yml (init)
   --force               Overwrite existing scaffolded files (init)
+  --compact             Show only totals and regressed, newly failing, or drifted cases (diff)
   --ignore-response     Compare request envelopes & fingerprints only (diff)
   --write               Apply modifications in-place (migrate-evalite, scrub)
   --dry-run             Preview migration changes without writing (default)
@@ -92,6 +94,7 @@ const ALL_BOOLEAN_FLAGS = new Set([
   "ci",
   "force",
   "ignore-response",
+  "compact",
   "no-persist",
   "check",
 ]);
@@ -146,7 +149,7 @@ const COMMAND_ALLOWED_FLAGS: Record<string, ReadonlySet<string>> = {
   ]),
   mcp: new Set(["help", "version", "root"]),
   inspect: new Set(["help", "version", "format", "output"]),
-  diff: new Set(["help", "version", "format", "ignore-response", "output"]),
+  diff: new Set(["help", "version", "format", "compact", "ignore-response", "output"]),
   scrub: new Set(["help", "version", "write", "format", "check"]),
   verify: new Set(["help", "version", "format"]),
   export: new Set(["help", "version", "format", "output"]),
@@ -625,27 +628,52 @@ function handleDiff(
       `Invalid --format "${fmtRaw}" for diff. Expected pretty|json|markdown.`
     );
   }
+  const compact = flags.get("compact") === true;
   const baselineParsed = readJsonFileStrict(baselinePath);
-  const baselineChecked = validateCassetteV1(baselineParsed);
-  if (!baselineChecked.valid) {
-    throw new EvalVCRInputError(
-      `Invalid baseline Cassette v1 "${baselinePath}": ${baselineChecked.errors.join("; ")}`
-    );
-  }
   const actualParsed = readJsonFileStrict(actualPath);
-  const actualChecked = validateCassetteV1(actualParsed);
-  if (!actualChecked.valid) {
-    throw new EvalVCRInputError(
-      `Invalid actual Cassette v1 "${actualPath}": ${actualChecked.errors.join("; ")}`
-    );
+
+  const baselineCassette = validateCassetteV1(baselineParsed);
+  const actualCassette = validateCassetteV1(actualParsed);
+  if (baselineCassette.valid && actualCassette.valid) {
+    const diffReport = diffCassettes(baselineCassette.data, actualCassette.data, {
+      ignoreResponse: flags.get("ignore-response") === true,
+    });
+    const rendered = formatCassetteDiff(diffReport, fmtRaw as CassetteDiffFormat, {
+      compact,
+    });
+    writeOutput(rendered, getStringFlag(flags, "output"), [baselinePath, actualPath]);
+    return diffReport.hasDrift ? 1 : 0;
   }
 
-  const diffReport = diffCassettes(baselineChecked.data, actualChecked.data, {
-    ignoreResponse: flags.get("ignore-response") === true,
-  });
-  const rendered = formatCassetteDiff(diffReport, fmtRaw as CassetteDiffFormat);
-  writeOutput(rendered, getStringFlag(flags, "output"), [baselinePath, actualPath]);
-  return diffReport.hasDrift ? 1 : 0;
+  const baselineReport = validateReportV1(baselineParsed);
+  const actualReport = validateReportV1(actualParsed);
+  if (baselineReport.valid && actualReport.valid) {
+    const reportDiff = diffReports(baselineReport.data, actualReport.data);
+    const rendered = formatReportDiff(reportDiff, fmtRaw as CassetteDiffFormat, {
+      compact,
+    });
+    writeOutput(rendered, getStringFlag(flags, "output"), [baselinePath, actualPath]);
+    return reportDiff.hasRegression ? 1 : 0;
+  }
+
+  if (!baselineCassette.valid && actualCassette.valid) {
+    throw new EvalVCRInputError(
+      `Invalid baseline Cassette v1 "${baselinePath}": ${baselineCassette.errors.join("; ")}`
+    );
+  }
+  if (baselineCassette.valid && !actualCassette.valid) {
+    throw new EvalVCRInputError(
+      `Invalid actual Cassette v1 "${actualPath}": ${actualCassette.errors.join("; ")}`
+    );
+  }
+  if (!baselineCassette.valid && !baselineReport.valid) {
+    throw new EvalVCRInputError(
+      `Invalid baseline Cassette v1 or Report v1 "${baselinePath}": ${baselineCassette.errors.join("; ")}`
+    );
+  }
+  throw new EvalVCRInputError(
+    `Invalid actual Cassette v1 or Report v1 "${actualPath}": ${actualCassette.errors.join("; ")}`
+  );
 }
 
 function collectCassetteFiles(rawPath: string): string[] {

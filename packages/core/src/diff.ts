@@ -4,6 +4,7 @@
 // language: TypeScript | runtime: Node >= 20 (ESM) | deterministic Cassette v1 diff & formatters
 
 import { diffValues } from "./cassette.js";
+import type { ReportDiffV1 } from "./mcp-server.js";
 import { buildFingerprintEnvelope, canonicalJson } from "./schemas.js";
 import { scrubText, scrubValue } from "./scrub.js";
 import type {
@@ -64,6 +65,10 @@ export interface CassetteDiffReport {
 
 export interface DiffCassettesOptions {
   ignoreResponse?: boolean;
+}
+
+export interface FormatDiffOptions {
+  compact?: boolean;
 }
 
 function buildComparableResponse(
@@ -316,7 +321,11 @@ function formatEntryHeader(entry: CassetteDiffEntry): string {
   return `#${entry.seq} [${entry.status.toUpperCase()}] ${kind} -> ${target}`;
 }
 
-export function formatCassetteDiffPretty(report: CassetteDiffReport): string {
+export function formatCassetteDiffPretty(
+  report: CassetteDiffReport,
+  options: FormatDiffOptions = {}
+): string {
+  const compact = options.compact === true;
   const verdict = report.hasDrift ? "DRIFT DETECTED" : "CLEAN";
   const { summary } = report;
   const lines: string[] = [
@@ -328,6 +337,22 @@ export function formatCassetteDiffPretty(report: CassetteDiffReport): string {
 
   if (report.ignoreResponse) {
     lines.push("Scope:    request envelopes & fingerprints only (--ignore-response)");
+  }
+
+  if (compact) {
+    const changed = report.entries.filter((entry) => entry.status !== "match");
+    if (changed.length === 0) {
+      lines.push("  No drifted, missing, or extra interactions.");
+      return `${lines.join("\n")}\n`;
+    }
+    for (const entry of changed) {
+      const paths = entry.diffs.map((d) => d.path).slice(0, 5).join(", ");
+      const more = entry.diffs.length > 5 ? `, +${entry.diffs.length - 5} more` : "";
+      const pathDetail = paths ? ` (${paths}${more})` : "";
+      lines.push(`  ${formatEntryHeader(entry)}${pathDetail}`);
+      if (entry.toolSummary) lines.push(`    ${entry.toolSummary}`);
+    }
+    return `${lines.join("\n")}\n`;
   }
 
   for (const entry of report.entries) {
@@ -356,7 +381,11 @@ export function formatCassetteDiffPretty(report: CassetteDiffReport): string {
   return `${lines.join("\n")}\n`;
 }
 
-export function formatCassetteDiffMarkdown(report: CassetteDiffReport): string {
+export function formatCassetteDiffMarkdown(
+  report: CassetteDiffReport,
+  options: FormatDiffOptions = {}
+): string {
+  const compact = options.compact === true;
   const badge = report.hasDrift ? "DRIFT DETECTED" : "CLEAN";
   const { summary } = report;
   const lines: string[] = [
@@ -374,6 +403,25 @@ export function formatCassetteDiffMarkdown(report: CassetteDiffReport): string {
   const changedEntries = report.entries.filter((e) => e.status !== "match");
   if (changedEntries.length === 0) {
     lines.push("", "All recorded interactions match with zero drift.");
+    return `${lines.join("\n")}\n`;
+  }
+
+  if (compact) {
+    lines.push(
+      "",
+      "| Seq | Status | Kind | Target | Diffs |",
+      "| ---: | :--- | :--- | :--- | :--- |"
+    );
+    for (const entry of changedEntries) {
+      const kind = entry.actualKind ?? entry.expectedKind ?? "unknown";
+      const target = entry.actualTarget ?? entry.expectedTarget ?? "";
+      const summaryText =
+        entry.toolSummary ??
+        `${entry.diffs.length} diff(s): ${entry.diffs.map((d) => d.path).slice(0, 4).join(", ")}`;
+      lines.push(
+        `| ${entry.seq} | ${entry.status.toUpperCase()} | ${escapeMarkdownCell(kind)} | ${escapeMarkdownCell(target)} | ${escapeMarkdownCell(summaryText)} |`
+      );
+    }
     return `${lines.join("\n")}\n`;
   }
 
@@ -401,13 +449,221 @@ export function formatCassetteDiffMarkdown(report: CassetteDiffReport): string {
 
 export function formatCassetteDiff(
   report: CassetteDiffReport,
-  format: CassetteDiffFormat
+  format: CassetteDiffFormat,
+  options: FormatDiffOptions = {}
 ): string {
   if (format === "json") {
-    return `${JSON.stringify(report, null, 2)}\n`;
+    const payload =
+      options.compact === true
+        ? {
+            ...report,
+            entries: report.entries.filter((entry) => entry.status !== "match"),
+          }
+        : report;
+    return `${JSON.stringify(payload, null, 2)}\n`;
   }
   if (format === "markdown") {
-    return formatCassetteDiffMarkdown(report);
+    return formatCassetteDiffMarkdown(report, options);
   }
-  return formatCassetteDiffPretty(report);
+  return formatCassetteDiffPretty(report, options);
+}
+
+function formatSignedDelta(value: number, digits = 4): string {
+  const fixed = Number.isInteger(value) ? String(value) : value.toFixed(digits);
+  return value > 0 ? `+${fixed}` : fixed;
+}
+
+export function formatReportDiffPretty(
+  report: ReportDiffV1,
+  options: FormatDiffOptions = {}
+): string {
+  const compact = options.compact === true;
+  const verdict = report.hasRegression ? "REGRESSION DETECTED" : "CLEAN";
+  const { baseline, current, deltas, counts } = report;
+  const lines: string[] = [
+    `evalvcr diff: ${verdict}`,
+    `Baseline: ${scrubText(baseline.runId)} (${baseline.status}, ${baseline.casesPassed}/${baseline.casesTotal} passed, avgScore=${baseline.averageScore.toFixed(4)}, passRate=${(baseline.passRate * 100).toFixed(1)}%, findings=${baseline.findingsCount})`,
+    `Current:  ${scrubText(current.runId)} (${current.status}, ${current.casesPassed}/${current.casesTotal} passed, avgScore=${current.averageScore.toFixed(4)} [${formatSignedDelta(deltas.averageScore)}], passRate=${(current.passRate * 100).toFixed(1)}% [${formatSignedDelta(deltas.passRate * 100, 1)}%], findings=${current.findingsCount})`,
+    `Summary:  regressed=${counts.regressedCases} | improved=${counts.improvedCases} | unchanged=${counts.unchangedCases} | added=${counts.addedCases} | removed=${counts.removedCases} | newFindings=${counts.newFindings} | resolvedFindings=${counts.resolvedFindings}`,
+  ];
+
+  const newlyFailingAdded = report.addedCases.filter((c) => !c.passed);
+
+  if (compact) {
+    if (
+      report.regressions.length === 0 &&
+      newlyFailingAdded.length === 0 &&
+      report.newFindings.length === 0
+    ) {
+      lines.push("  No regressions or newly failing cases.");
+      return `${lines.join("\n")}\n`;
+    }
+    for (const item of report.regressions) {
+      const statusNote = item.statusChanged
+        ? ` (${item.baselinePassed ? "PASS" : "FAIL"} -> ${item.currentPassed ? "PASS" : "FAIL"})`
+        : "";
+      lines.push(
+        `  [REGRESSED] ${scrubText(item.suite)} / ${scrubText(item.caseName)}: ${item.baselineScore.toFixed(4)} -> ${item.currentScore.toFixed(4)} (${formatSignedDelta(item.scoreDelta)})${statusNote}`
+      );
+    }
+    for (const item of newlyFailingAdded) {
+      lines.push(
+        `  [NEW FAIL]  ${scrubText(item.suite)} / ${scrubText(item.caseName)}: score=${item.score.toFixed(4)}`
+      );
+    }
+    for (const finding of report.newFindings) {
+      lines.push(
+        `  [FINDING]   [${finding.severity.toUpperCase()}] ${scrubText(finding.ruleId)}: ${scrubText(finding.message)}`
+      );
+    }
+    return `${lines.join("\n")}\n`;
+  }
+
+  for (const item of report.regressions) {
+    lines.push(
+      `  [REGRESSED] ${scrubText(item.suite)} / ${scrubText(item.caseName)}: ${item.baselineScore.toFixed(4)} -> ${item.currentScore.toFixed(4)} (${formatSignedDelta(item.scoreDelta)}) [${item.baselinePassed ? "PASS" : "FAIL"} -> ${item.currentPassed ? "PASS" : "FAIL"}]`
+    );
+  }
+  for (const item of report.improvements) {
+    lines.push(
+      `  [IMPROVED]  ${scrubText(item.suite)} / ${scrubText(item.caseName)}: ${item.baselineScore.toFixed(4)} -> ${item.currentScore.toFixed(4)} (${formatSignedDelta(item.scoreDelta)}) [${item.baselinePassed ? "PASS" : "FAIL"} -> ${item.currentPassed ? "PASS" : "FAIL"}]`
+    );
+  }
+  for (const item of report.addedCases) {
+    lines.push(
+      `  [ADDED]     ${scrubText(item.suite)} / ${scrubText(item.caseName)}: score=${item.score.toFixed(4)} [${item.passed ? "PASS" : "FAIL"}]`
+    );
+  }
+  for (const item of report.removedCases) {
+    lines.push(
+      `  [REMOVED]   ${scrubText(item.suite)} / ${scrubText(item.caseName)}: score=${item.score.toFixed(4)} [${item.passed ? "PASS" : "FAIL"}]`
+    );
+  }
+  for (const finding of report.newFindings) {
+    lines.push(
+      `  [NEW FINDING] [${finding.severity.toUpperCase()}] ${scrubText(finding.ruleId)}: ${scrubText(finding.message)}`
+    );
+  }
+  for (const finding of report.resolvedFindings) {
+    lines.push(
+      `  [RESOLVED]  [${finding.severity.toUpperCase()}] ${scrubText(finding.ruleId)}: ${scrubText(finding.message)}`
+    );
+  }
+  if (
+    report.regressions.length === 0 &&
+    report.improvements.length === 0 &&
+    report.addedCases.length === 0 &&
+    report.removedCases.length === 0 &&
+    report.newFindings.length === 0 &&
+    report.resolvedFindings.length === 0
+  ) {
+    lines.push("  All cases and findings match with zero changes.");
+  }
+
+  return `${lines.join("\n")}\n`;
+}
+
+export function formatReportDiffMarkdown(
+  report: ReportDiffV1,
+  options: FormatDiffOptions = {}
+): string {
+  const compact = options.compact === true;
+  const badge = report.hasRegression ? "REGRESSION DETECTED" : "CLEAN";
+  const { baseline, current, counts } = report;
+  const lines: string[] = [
+    `## evalvcr Report Diff: ${badge}`,
+    "",
+    `- **Baseline:** \`${scrubText(baseline.runId)}\` (${baseline.casesPassed}/${baseline.casesTotal} passed, avgScore=${baseline.averageScore.toFixed(4)})`,
+    `- **Current:** \`${scrubText(current.runId)}\` (${current.casesPassed}/${current.casesTotal} passed, avgScore=${current.averageScore.toFixed(4)})`,
+    `- **Summary:** ${counts.regressedCases} regressed · ${counts.improvedCases} improved · ${counts.unchangedCases} unchanged · ${counts.addedCases} added · ${counts.removedCases} removed · ${counts.newFindings} new finding(s)`,
+  ];
+
+  const newlyFailingAdded = report.addedCases.filter((c) => !c.passed);
+  const rows: string[] = [];
+
+  for (const item of report.regressions) {
+    rows.push(
+      `| REGRESSED | ${escapeMarkdownCell(scrubText(item.suite))} | ${escapeMarkdownCell(scrubText(item.caseName))} | ${item.baselineScore.toFixed(4)} -> ${item.currentScore.toFixed(4)} (${formatSignedDelta(item.scoreDelta)}) |`
+    );
+  }
+  if (compact) {
+    for (const item of newlyFailingAdded) {
+      rows.push(
+        `| NEW FAIL | ${escapeMarkdownCell(scrubText(item.suite))} | ${escapeMarkdownCell(scrubText(item.caseName))} | ${item.score.toFixed(4)} |`
+      );
+    }
+  } else {
+    for (const item of report.improvements) {
+      rows.push(
+        `| IMPROVED | ${escapeMarkdownCell(scrubText(item.suite))} | ${escapeMarkdownCell(scrubText(item.caseName))} | ${item.baselineScore.toFixed(4)} -> ${item.currentScore.toFixed(4)} (${formatSignedDelta(item.scoreDelta)}) |`
+      );
+    }
+    for (const item of report.addedCases) {
+      rows.push(
+        `| ADDED | ${escapeMarkdownCell(scrubText(item.suite))} | ${escapeMarkdownCell(scrubText(item.caseName))} | ${item.score.toFixed(4)} (${item.passed ? "PASS" : "FAIL"}) |`
+      );
+    }
+    for (const item of report.removedCases) {
+      rows.push(
+        `| REMOVED | ${escapeMarkdownCell(scrubText(item.suite))} | ${escapeMarkdownCell(scrubText(item.caseName))} | ${item.score.toFixed(4)} (${item.passed ? "PASS" : "FAIL"}) |`
+      );
+    }
+  }
+
+  if (rows.length === 0 && report.newFindings.length === 0) {
+    lines.push(
+      "",
+      compact
+        ? "No regressions or newly failing cases."
+        : "All cases and findings match with zero changes."
+    );
+    return `${lines.join("\n")}\n`;
+  }
+
+  if (rows.length > 0) {
+    lines.push(
+      "",
+      "| Status | Suite | Case | Score |",
+      "| :--- | :--- | :--- | :--- |",
+      ...rows
+    );
+  }
+  if (report.newFindings.length > 0) {
+    lines.push("", "### New Findings", "");
+    for (const finding of report.newFindings) {
+      lines.push(
+        `- **[${finding.severity.toUpperCase()}]** \`${scrubText(finding.ruleId)}\`: ${scrubText(finding.message)}`
+      );
+    }
+  }
+
+  return `${lines.join("\n")}\n`;
+}
+
+export function formatReportDiff(
+  report: ReportDiffV1,
+  format: CassetteDiffFormat,
+  options: FormatDiffOptions = {}
+): string {
+  if (format === "json") {
+    const payload =
+      options.compact === true
+        ? {
+            schemaVersion: report.schemaVersion,
+            hasRegression: report.hasRegression,
+            baseline: report.baseline,
+            current: report.current,
+            deltas: report.deltas,
+            counts: report.counts,
+            regressions: report.regressions,
+            newlyFailingCases: report.addedCases.filter((c) => !c.passed),
+            newFindings: report.newFindings,
+          }
+        : report;
+    return `${JSON.stringify(payload, null, 2)}\n`;
+  }
+  if (format === "markdown") {
+    return formatReportDiffMarkdown(report, options);
+  }
+  return formatReportDiffPretty(report, options);
 }
