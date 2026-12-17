@@ -1,6 +1,6 @@
 ---
 title: "Scorers & Security Guards"
-description: "22 atomic scorers (21 deterministic + cached llmJudge) and 9 SARIF security/integrity guards in @evalvcr/scorers."
+description: "23 atomic scorers (22 deterministic + cached llmJudge) and 9 SARIF security/integrity guards in @evalvcr/scorers."
 ---
 
 Install `@evalvcr/scorers` alongside `evalvcr`:
@@ -22,6 +22,7 @@ npm install -D @evalvcr/scorers
 | `toolCallOrder` | Strict or subsequence tool-call ordering verification |
 | `noDuplicateToolCalls` | Flags repeated tool calls (`maxRepeats`, optional `ignoreArgs`) |
 | `toolCallCountBudget` | Upper bound on total calls, optional `minCalls` and `perToolMax` |
+| `allowedToolsOnly` | Deterministic allowlist that fails whenever any tool outside the approved set is invoked (`requireAtLeastOne`, `caseInsensitive`) |
 | `latencyBudget` | Enforces `durationMs` budget thresholds |
 | `tokenCostBudget` | Enforces `usage.totalTokens` and `usage.costUsd` budgets |
 | `levenshteinSimilarity` | Normalized edit-distance similarity (`0..1`) |

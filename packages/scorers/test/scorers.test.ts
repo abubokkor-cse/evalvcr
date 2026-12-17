@@ -1,5 +1,5 @@
 // packages/scorers/test/scorers.test.ts
-// language: TypeScript | runtime: Node >= 20 (ESM) | unit tests for all 22 atomic scorers
+// language: TypeScript | runtime: Node >= 20 (ESM) | unit tests for all 23 atomic scorers
 
 import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -34,9 +34,9 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const SCORERS_DIR = join(__dirname, "..", "src", "scorers");
 
 describe("@evalvcr/scorers ergonomics & line-count invariant", () => {
-  it("keeps all 22 atomic scorer modules between 40 and 80 lines", () => {
+  it("keeps all 23 atomic scorer modules between 40 and 80 lines", () => {
     const files = readdirSync(SCORERS_DIR).filter((f) => f.endsWith(".ts"));
-    expect(files).toHaveLength(22);
+    expect(files).toHaveLength(23);
     for (const file of files) {
       const content = readFileSync(join(SCORERS_DIR, file), "utf8");
       const lines = content.trimEnd().split(/\r?\n/).length;

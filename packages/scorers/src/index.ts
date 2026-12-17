@@ -33,6 +33,10 @@ export {
   type ToolCallCountBudgetOptions,
 } from "./scorers/tool-call-count-budget.js";
 export {
+  allowedToolsOnly,
+  type AllowedToolsOnlyOptions,
+} from "./scorers/allowed-tools-only.js";
+export {
   latencyBudget,
   type LatencyBudgetOptions,
 } from "./scorers/latency-budget.js";
